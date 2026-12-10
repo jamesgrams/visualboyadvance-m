@@ -786,6 +786,11 @@ AudioApi StringToAudioApi(const wxString& config_name, const wxString& input) {
         return string_to_audio_api;
     }());
 
+    // Older wx configurations called the SDL audio driver "sdl".
+    if (input == "sdl") {
+        return AudioApi::kSDL;
+    }
+
     const auto iter = kStringToAudioApi.find(input);
     if (iter == kStringToAudioApi.end()) {
         wxLogWarning(_("Invalid value %s for option %s; valid values are %s"),
