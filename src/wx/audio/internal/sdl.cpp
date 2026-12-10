@@ -194,7 +194,7 @@ bool SDLAudio::init(long sampleRate) {
 #else
     const wxString device_name = OPTION(kSoundAudioDevice);
 
-    if (device_name == _("Default device")) {
+    if (device_name.empty() || device_name == _("Default device")) {
         sound_device = SDL_OpenAudioDevice(NULL, 0, &audio, NULL, 0);
     } else {
         sound_device = SDL_OpenAudioDevice(device_name.mb_str(), 0, &audio, NULL, 0);
