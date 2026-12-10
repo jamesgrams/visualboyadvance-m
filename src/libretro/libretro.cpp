@@ -1,39 +1,37 @@
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <string>
-#include <vector>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <libretro.h>
 
 #include "SoundRetro.h"
-#include "libretro.h"
 #include "libretro_core_options.h"
 #include "scrc32.h"
 
-#include "../System.h"
-#include "../Util.h"
-#include "../apu/Blip_Buffer.h"
-#include "../apu/Gb_Apu.h"
-#include "../apu/Gb_Oscs.h"
-#include "../common/Port.h"
-#include "../common/ConfigManager.h"
-#include "../gba/Cheats.h"
-#include "../gba/EEprom.h"
-#include "../gba/Flash.h"
-#include "../gba/GBAGfx.h"
-#include "../gba/Globals.h"
-#include "../gba/RTC.h"
-#include "../gba/Sound.h"
-#include "../gba/bios.h"
+#include "components/filters_agb/filters_agb.h"
+#include "components/filters_cgb/filters_cgb.h"
+#include "components/filters_interframe/interframe.h"
+#include "core/base/check.h"
+#include "core/base/system.h"
+#include "core/base/file_util.h"
+#include "core/base/sizes.h"
+#include "core/gb/gb.h"
+#include "core/gb/gbCheats.h"
+#include "core/gb/gbGlobals.h"
+#include "core/gb/gbMemory.h"
+#include "core/gb/gbSound.h"
+#include "core/gba/gbaCheats.h"
+#include "core/gba/gbaEeprom.h"
+#include "core/gba/gbaFlash.h"
+#include "core/gba/gbaGlobals.h"
+#include "core/gba/gbaRtc.h"
+#include "core/gba/gbaSound.h"
 
-#include "../gb/gb.h"
-#include "../gb/gbCheats.h"
-#include "../gb/gbGlobals.h"
-#include "../gb/gbMemory.h"
-#include "../gb/gbSGB.h"
-#include "../gb/gbSound.h"
-
-#include "../filters/interframe.hpp"
+#if __STDC_WANT_SECURE_LIB__
+#define snprintf sprintf_s
+#define vsnprintf vsprintf_s
+#endif
 
 #define FRAMERATE  (16777216.0 / 280896.0) // 59.73
 #define SAMPLERATE 32768.0
@@ -48,6 +46,7 @@ static retro_input_poll_t poll_cb;
 static retro_input_state_t input_cb;
 static retro_environment_t environ_cb;
 static retro_set_rumble_state_t rumble_cb;
+static retro_audio_sample_t audio_cb;
 retro_audio_sample_batch_t audio_batch_cb;
 
 static char retro_system_directory[2048];
@@ -59,11 +58,12 @@ static bool option_sndInterpolation = true;
 static bool option_useBios = false;
 static bool option_colorizerHack = false;
 static bool option_forceRTCenable = false;
-static bool option_showAdvancedOptions = false;
 static double option_sndFiltering = 0.5;
 static unsigned option_gbPalette = 0;
 static bool option_lcdfilter = false;
+
 // filters
+typedef void (*IFBFilterFunc)(uint8_t*, uint32_t, int, int);
 static IFBFilterFunc ifb_filter_func = NULL;
 
 static unsigned retropad_device[4] = {0};
@@ -71,8 +71,10 @@ static unsigned systemWidth = gbaWidth;
 static unsigned systemHeight = gbaHeight;
 static EmulatedSystem* core = NULL;
 static IMAGE_TYPE type = IMAGE_UNKNOWN;
+static bool libretro_supports_bitmasks = false;
 
 // global vars
+uint8_t  systemColorMap8[0x10000];
 uint16_t systemColorMap16[0x10000];
 uint32_t systemColorMap32[0x10000];
 int RGB_LOW_BITS_MASK = 0x821; // used for 16bit inter-frame filters
@@ -80,80 +82,16 @@ int systemRedShift = 0;
 int systemBlueShift = 0;
 int systemGreenShift = 0;
 int systemColorDepth = 32;
-int systemDebug = 0;
 int systemVerbose = 0;
 int systemFrameSkip = 0;
 int systemSaveUpdateCounter = SYSTEM_SAVE_NOT_UPDATED;
-int systemSpeed = 0;
 int emulating = 0;
 
+struct CoreOptions coreOptions;
+
+#ifdef VBAM_ENABLE_DEBUGGER
 void (*dbgOutput)(const char* s, uint32_t addr);
 void (*dbgSignal)(int sig, int number);
-
-// Dummy vars/funcs for serial io emulation without LINK communication related stuff
-#ifndef NO_LINK
-#include "../gba/GBALink.h"
-uint8_t gbSIO_SC;
-bool LinkIsWaiting;
-bool LinkFirstTime;
-bool EmuReseted;
-int winGbPrinterEnabled;
-bool gba_joybus_active = false;
-
-#define UPDATE_REG(address, value) WRITE16LE(((uint16_t*)&ioMem[address]), value)
-
-LinkMode GetLinkMode()
-{
-    return LINK_DISCONNECTED;
-}
-
-void StartGPLink(uint16_t value)
-{
-    if (!ioMem)
-        return;
-
-    UPDATE_REG(COMM_RCNT, value);
-}
-
-void LinkUpdate(int ticks)
-{
-}
-
-void StartLink(uint16_t siocnt)
-{
-/*    log("'s' siocnt = %04x\n", siocnt); */
-
-    if (!ioMem)
-        return;
-
-    if(siocnt & 0x80)
-    {
-        siocnt &= 0xff7f;
-        if(siocnt & 1 && (siocnt & 0x4000))
-        {
-            UPDATE_REG(COMM_SIOCNT, 0xFF);
-            IF |= 0x80;
-            UPDATE_REG(0x202, IF);
-            siocnt &= 0x7f7f;
-        }
-    }
-    UPDATE_REG(COMM_SIOCNT, siocnt);
-}
-
-void CheckLinkConnection()
-{
-}
-
-void gbInitLink()
-{
-   LinkIsWaiting = false;
-   LinkFirstTime = true;
-}
-
-uint16_t gbLinkUpdate(uint8_t b, int gbSerialOn) //used on external clock
-{
-   return (b << 8);
-}
 #endif
 
 #define GS555(x) (x | (x << 5) | (x << 10))
@@ -227,24 +165,54 @@ static void set_gbPalette(void)
 
 static void* gb_rtcdata_prt(void)
 {
-    switch (gbRomType) {
-    case 0x0f:
-    case 0x10: // MBC3 + extended
+    switch (g_gbCartData.mapper_type()) {
+    case gbCartData::MapperType::kMbc3:
         return &gbDataMBC3.mapperSeconds;
-    case 0xfd: // TAMA5 + extended
+    case gbCartData::MapperType::kTama5:
         return &gbDataTAMA5.mapperSeconds;
+    case gbCartData::MapperType::kHuC3:
+        return &gbRTCHuC3.mapperLastTime;
+    case gbCartData::MapperType::kNone:
+    case gbCartData::MapperType::kMbc1:
+    case gbCartData::MapperType::kMbc2:
+    case gbCartData::MapperType::kMbc5:
+    case gbCartData::MapperType::kMbc6:
+    case gbCartData::MapperType::kMbc7:
+    case gbCartData::MapperType::kPocketCamera:
+    case gbCartData::MapperType::kMmm01:
+    case gbCartData::MapperType::kHuC1:
+    case gbCartData::MapperType::kGameGenie:
+    case gbCartData::MapperType::kGameShark:
+    case gbCartData::MapperType::kUnknown:
+        VBAM_NOTREACHED();
+        return NULL;
     }
     return NULL;
 }
 
 static size_t gb_rtcdata_size(void)
 {
-    switch (gbRomType) {
-    case 0x0f:
-    case 0x10: // MBC3 + extended
+    switch (g_gbCartData.mapper_type()) {
+    case gbCartData::MapperType::kMbc3:
         return MBC3_RTC_DATA_SIZE;
-    case 0xfd: // TAMA5 + extended
+    case gbCartData::MapperType::kTama5:
         return TAMA5_RTC_DATA_SIZE;
+    case gbCartData::MapperType::kHuC3:
+        return sizeof(gbRTCHuC3.mapperLastTime);
+    case gbCartData::MapperType::kNone:
+    case gbCartData::MapperType::kMbc1:
+    case gbCartData::MapperType::kMbc2:
+    case gbCartData::MapperType::kMbc5:
+    case gbCartData::MapperType::kMbc6:
+    case gbCartData::MapperType::kMbc7:
+    case gbCartData::MapperType::kPocketCamera:
+    case gbCartData::MapperType::kMmm01:
+    case gbCartData::MapperType::kHuC1:
+    case gbCartData::MapperType::kGameGenie:
+    case gbCartData::MapperType::kGameShark:
+    case gbCartData::MapperType::kUnknown:
+        VBAM_NOTREACHED();
+        break;
     }
     return 0;
 }
@@ -256,9 +224,8 @@ static void gbInitRTC(void)
     time(&rawtime);
     lt = localtime(&rawtime);
 
-    switch (gbRomType) {
-    case 0x0f:
-    case 0x10:
+    switch (g_gbCartData.mapper_type()) {
+    case gbCartData::MapperType::kMbc3:
         gbDataMBC3.mapperSeconds = lt->tm_sec;
         gbDataMBC3.mapperMinutes = lt->tm_min;
         gbDataMBC3.mapperHours = lt->tm_hour;
@@ -266,7 +233,7 @@ static void gbInitRTC(void)
         gbDataMBC3.mapperControl = (gbDataMBC3.mapperControl & 0xfe) | (lt->tm_yday > 255 ? 1 : 0);
         gbDataMBC3.mapperLastTime = rawtime;
         break;
-    case 0xfd: {
+    case gbCartData::MapperType::kTama5: {
         uint8_t gbDaysinMonth[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
         int days = lt->tm_yday + 365 * 3;
         gbDataTAMA5.mapperSeconds = lt->tm_sec;
@@ -295,6 +262,23 @@ static void gbInitRTC(void)
             gbDataTAMA5.mapperControl = (gbDataTAMA5.mapperControl & 0xfe) | (lt->tm_yday > 255 ? 1 : 0);
         }
         break;
+    case gbCartData::MapperType::kHuC3:
+        gbRTCHuC3.mapperLastTime = rawtime;
+        break;
+    case gbCartData::MapperType::kNone:
+    case gbCartData::MapperType::kMbc1:
+    case gbCartData::MapperType::kMbc2:
+    case gbCartData::MapperType::kMbc5:
+    case gbCartData::MapperType::kMbc6:
+    case gbCartData::MapperType::kMbc7:
+    case gbCartData::MapperType::kPocketCamera:
+    case gbCartData::MapperType::kMmm01:
+    case gbCartData::MapperType::kHuC1:
+    case gbCartData::MapperType::kGameGenie:
+    case gbCartData::MapperType::kGameShark:
+    case gbCartData::MapperType::kUnknown:
+        VBAM_NOTREACHED();
+        break;
     }
 }
 
@@ -305,17 +289,17 @@ static void SetGBBorder(unsigned val)
 
     switch (val) {
         case 0:
-            _changed = ((systemWidth != gbWidth) || (systemHeight != gbHeight)) ? 1 : 0;
-            systemWidth = gbBorderLineSkip = gbWidth;
-            systemHeight = gbHeight;
+            _changed = ((systemWidth != kGBWidth) || (systemHeight != kGBHeight)) ? 1 : 0;
+            systemWidth = gbBorderLineSkip = kGBWidth;
+            systemHeight = kGBHeight;
             gbBorderColumnSkip = gbBorderRowSkip = 0;
             break;
         case 1:
-            _changed = ((systemWidth != sgbWidth) || (systemHeight != sgbHeight)) ? 1 : 0;
-            systemWidth = gbBorderLineSkip = sgbWidth;
-            systemHeight = sgbHeight;
-            gbBorderColumnSkip = (sgbWidth - gbWidth) >> 1;
-            gbBorderRowSkip = (sgbHeight - gbHeight) >> 1;
+            _changed = ((systemWidth != kSGBWidth) || (systemHeight != kSGBHeight)) ? 1 : 0;
+            systemWidth = gbBorderLineSkip = kSGBWidth;
+            systemHeight = kSGBHeight;
+            gbBorderColumnSkip = (kSGBWidth - kGBWidth) >> 1;
+            gbBorderRowSkip = (kSGBHeight - kGBHeight) >> 1;
             break;
     }
 
@@ -335,16 +319,16 @@ void* retro_get_memory_data(unsigned id)
     case IMAGE_GBA:
         switch (id) {
         case RETRO_MEMORY_SAVE_RAM:
-            if ((saveType == GBA_SAVE_EEPROM) | (saveType == GBA_SAVE_EEPROM_SENSOR))
+            if ((coreOptions.saveType == GBA_SAVE_EEPROM) | (coreOptions.saveType == GBA_SAVE_EEPROM_SENSOR))
                 data =  eepromData;
-            else if ((saveType == GBA_SAVE_SRAM) | (saveType == GBA_SAVE_FLASH))
+            else if ((coreOptions.saveType == GBA_SAVE_SRAM) | (coreOptions.saveType == GBA_SAVE_FLASH))
                 data = flashSaveMemory;
             break;
         case RETRO_MEMORY_SYSTEM_RAM:
-            data = workRAM;
+            data = g_workRAM;
             break;
         case RETRO_MEMORY_VIDEO_RAM:
-            data = vram;
+            data = g_vram;
             break;
         }
         break;
@@ -352,7 +336,7 @@ void* retro_get_memory_data(unsigned id)
     case IMAGE_GB:
         switch (id) {
         case RETRO_MEMORY_SAVE_RAM:
-            if (gbBattery)
+            if (g_gbCartData.has_battery())
                 data = gbRam;
             break;
         case RETRO_MEMORY_SYSTEM_RAM:
@@ -362,7 +346,7 @@ void* retro_get_memory_data(unsigned id)
             data = (gbCgbMode ? gbVram : (gbMemory + 0x8000));
             break;
         case RETRO_MEMORY_RTC:
-            if (gbBattery && gbRTCPresent)
+            if (g_gbCartData.has_rtc())
                 data = gb_rtcdata_prt();
             break;
         }
@@ -381,18 +365,18 @@ size_t retro_get_memory_size(unsigned id)
     case IMAGE_GBA:
         switch (id) {
         case RETRO_MEMORY_SAVE_RAM:
-            if ((saveType == GBA_SAVE_EEPROM) | (saveType == GBA_SAVE_EEPROM_SENSOR))
+            if ((coreOptions.saveType == GBA_SAVE_EEPROM) | (coreOptions.saveType == GBA_SAVE_EEPROM_SENSOR))
                 size = eepromSize;
-            else if (saveType == GBA_SAVE_FLASH)
-                size = flashSize;
-            else if (saveType == GBA_SAVE_SRAM)
+            else if (coreOptions.saveType == GBA_SAVE_FLASH)
+                size = g_flashSize;
+            else if (coreOptions.saveType == GBA_SAVE_SRAM)
                 size = SIZE_SRAM;
             break;
         case RETRO_MEMORY_SYSTEM_RAM:
             size = SIZE_WRAM;
             break;
         case RETRO_MEMORY_VIDEO_RAM:
-            size = SIZE_VRAM - 0x2000; // usuable vram is only 0x18000
+            size = SIZE_VRAM - 0x2000; // usuable g_vram is only 0x18000
             break;
         }
         break;
@@ -400,8 +384,8 @@ size_t retro_get_memory_size(unsigned id)
     case IMAGE_GB:
         switch (id) {
         case RETRO_MEMORY_SAVE_RAM:
-            if (gbBattery)
-                size = gbRamSize;
+            if (g_gbCartData.has_battery())
+                size = g_gbCartData.ram_size();
             break;
         case RETRO_MEMORY_SYSTEM_RAM:
             size = gbCgbMode ? 0x8000 : 0x2000;
@@ -410,7 +394,8 @@ size_t retro_get_memory_size(unsigned id)
             size = gbCgbMode ? 0x4000 : 0x2000;
             break;
         case RETRO_MEMORY_RTC:
-            size = gb_rtcdata_size();
+            if (g_gbCartData.has_rtc())
+                size = gb_rtcdata_size();
             break;
         }
         break;
@@ -432,6 +417,7 @@ void retro_set_video_refresh(retro_video_refresh_t cb)
 
 void retro_set_audio_sample(retro_audio_sample_t cb)
 {
+    audio_cb = cb;
 }
 
 void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb)
@@ -566,7 +552,8 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
 void retro_set_environment(retro_environment_t cb)
 {
    environ_cb = cb;
-   libretro_set_core_options(environ_cb);
+   bool categoriesSupported;
+   libretro_set_core_options(environ_cb, &categoriesSupported);
 }
 
 void retro_get_system_info(struct retro_system_info *info)
@@ -590,8 +577,8 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
 
    if (type == IMAGE_GB) {
       aspect = !gbBorderOn ? (10.0 / 9.0) : (8.0 / 7.0);
-      maxWidth = !gbBorderOn ? gbWidth : sgbWidth;
-      maxHeight = !gbBorderOn ? gbHeight : sgbHeight;
+      maxWidth = !gbBorderOn ? kGBWidth : kSGBWidth;
+      maxHeight = !gbBorderOn ? kGBHeight : kSGBHeight;
    }
 
    info->geometry.base_width = systemWidth;
@@ -605,20 +592,35 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
 
 void retro_init(void)
 {
-   struct retro_log_callback log;
-   struct retro_rumble_interface rumble;
+    // The libretro core uses a few different defaults.
+    coreOptions.mirroringEnable = false;
+    coreOptions.parseDebug = true;
+    coreOptions.cheatsEnabled = 0;
+    coreOptions.skipSaveGameBattery = 0;
+    coreOptions.gbPrinterEnabled = 0;
 
-   environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe);
-   if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log))
-      log_cb = log.log;
-   else
-      log_cb = NULL;
+    struct retro_log_callback log;
+    struct retro_rumble_interface rumble;
 
-   const char* dir = NULL;
-   if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
-       snprintf(retro_system_directory, sizeof(retro_system_directory), "%s", dir);
+    environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe);
+    if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log))
+       log_cb = log.log;
+    else
+       log_cb = NULL;
 
-#ifdef FRONTEND_SUPPORTS_RGB565
+    const char* dir = NULL;
+    if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
+        snprintf(retro_system_directory, sizeof(retro_system_directory), "%s", dir);
+
+#ifdef FRONTEND_SUPPORT_BGR1555
+    systemColorDepth = 16;
+    systemRedShift = 0;
+    systemGreenShift = 5;
+    systemBlueShift = 10;
+    enum retro_pixel_format rgb1555 = RETRO_PIXEL_FORMAT_0RGB1555;
+    if (environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &rgb1555) && log_cb)
+        log_cb(RETRO_LOG_INFO, "Frontend supports BGR1555 - will use that instead of XRGB1555.\n");
+#elif defined(FRONTEND_SUPPORTS_RGB565)
     systemColorDepth = 16;
     systemRedShift = 11;
     systemGreenShift = 6;
@@ -643,13 +645,19 @@ void retro_init(void)
       rumble_cb = rumble.set_rumble_state;
    else
       rumble_cb = NULL;
+
+   if (environ_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL))
+   {
+      libretro_supports_bitmasks = true;
+      log_cb(RETRO_LOG_INFO, "SET_SUPPORT_INPUT_BITMASK: yes\n");
+   }
 }
 
 static const char *gbGetCartridgeType(void)
 {
     const char *type = "Unknown";
 
-    switch (gbRom[0x147]) {
+    switch (g_gbCartData.mapper_flag()) {
     case 0x00:
         type = "ROM";
         break;
@@ -740,24 +748,33 @@ static const char *gbGetSaveRamSize(void)
 {
     const char *type = "Unknown";
 
-    switch (gbRom[0x149]) {
+    switch (g_gbCartData.ram_size()) {
     case 0:
         type = "None";
         break;
-    case 1:
+    case k256B:
+        type = "256B";
+        break;
+    case k512B:
+        type = "512B";
+        break;
+    case k2KiB:
         type = "2K";
         break;
-    case 2:
+    case k8KiB:
         type = "8K";
         break;
-    case 3:
+    case k32KiB:
         type = "32K";
         break;
-    case 4:
+    case k64KiB:
+        type = "64K";
+        break;
+    case k128KiB:
         type = "128K";
         break;
-    case 5:
-        type = "64K";
+    default:
+        type = "Unknown";
         break;
     }
 
@@ -771,7 +788,7 @@ typedef struct {
     int saveType;  // 0auto 1eeprom 2sram 3flash 4sensor+eeprom 5none
     int rtcEnabled;
     int mirroringEnabled;
-    int useBios;
+    int useBios; // unused?
 } ini_t;
 
 static const ini_t gbaover[512] = {
@@ -795,30 +812,30 @@ static void load_image_preferences(void)
     bool hasRumble = false;
     char buffer[12 + 1];
     unsigned i = 0, found_no = 0;
-    unsigned long romCrc32 = crc32(0, rom, romSize);
+    unsigned long romCrc32 = crc32(0, g_rom, romSize);
 
-    cpuSaveType = GBA_SAVE_AUTO;
-    flashSize = SIZE_FLASH512;
+    coreOptions.cpuSaveType = GBA_SAVE_AUTO;
+    g_flashSize = SIZE_FLASH512;
     eepromSize = SIZE_EEPROM_512;
-    rtcEnabled = false;
-    mirroringEnable = false;
+    coreOptions.rtcEnabled = false;
+    coreOptions.mirroringEnable = false;
 
     log("File CRC32      : 0x%08X\n", romCrc32);
 
     buffer[0] = 0;
     for (i = 0; i < 12; i++) {
-        if (rom[0xa0 + i] == 0)
+        if (g_rom[0xa0 + i] == 0)
             break;
-        buffer[i] = rom[0xa0 + i];
+        buffer[i] = g_rom[0xa0 + i];
     }
 
     buffer[i] = 0;
     log("Game Title      : %s\n", buffer);
 
-    buffer[0] = rom[0xac];
-    buffer[1] = rom[0xad];
-    buffer[2] = rom[0xae];
-    buffer[3] = rom[0xaf];
+    buffer[0] = g_rom[0xac];
+    buffer[1] = g_rom[0xad];
+    buffer[2] = g_rom[0xae];
+    buffer[3] = g_rom[0xaf];
     buffer[4] = 0;
     log("Game Code       : %s\n", buffer);
 
@@ -833,50 +850,50 @@ static void load_image_preferences(void)
     if (found) {
         log("Name            : %s\n", gbaover[found_no].romtitle);
 
-        rtcEnabled = gbaover[found_no].rtcEnabled;
-        cpuSaveType = gbaover[found_no].saveType;
+        coreOptions.rtcEnabled = gbaover[found_no].rtcEnabled;
+        coreOptions.cpuSaveType = gbaover[found_no].saveType;
 
         unsigned size = gbaover[found_no].saveSize;
-        if (cpuSaveType == GBA_SAVE_SRAM)
-            flashSize = SIZE_SRAM;
-        else if (cpuSaveType == GBA_SAVE_FLASH)
-            flashSize = (size == SIZE_FLASH1M) ? SIZE_FLASH1M : SIZE_FLASH512;
-        else if ((cpuSaveType == GBA_SAVE_EEPROM) || (cpuSaveType == GBA_SAVE_EEPROM_SENSOR))
+        if (coreOptions.cpuSaveType == GBA_SAVE_SRAM)
+            g_flashSize = SIZE_SRAM;
+        else if (coreOptions.cpuSaveType == GBA_SAVE_FLASH)
+            g_flashSize = (size == SIZE_FLASH1M) ? SIZE_FLASH1M : SIZE_FLASH512;
+        else if ((coreOptions.cpuSaveType == GBA_SAVE_EEPROM) || (coreOptions.cpuSaveType == GBA_SAVE_EEPROM_SENSOR))
             eepromSize = (size == SIZE_EEPROM_8K) ? SIZE_EEPROM_8K : SIZE_EEPROM_512;
     }
 
     // gameID that starts with 'F' are classic/famicom games
-    mirroringEnable = (buffer[0] == 'F') ? true : false;
+    coreOptions.mirroringEnable = (buffer[0] == 'F') ? true : false;
 
-    if (!cpuSaveType)
-        utilGBAFindSave(romSize);
+    if (!coreOptions.cpuSaveType)
+        flashDetectSaveType(romSize);
 
-    saveType = cpuSaveType;
+    coreOptions.saveType = coreOptions.cpuSaveType;
 
-    if (flashSize == SIZE_FLASH512 || flashSize == SIZE_FLASH1M)
-        flashSetSize(flashSize);
+    if (g_flashSize == SIZE_FLASH512 || g_flashSize == SIZE_FLASH1M)
+        flashSetSize(g_flashSize);
 
     if (option_forceRTCenable)
-        rtcEnabled = true;
+        coreOptions.rtcEnabled = true;
 
-    rtcEnable(rtcEnabled);
+    rtcEnable(coreOptions.rtcEnabled);
 
     // game code starting with 'R' or 'V' has rumble support
     if ((buffer[0] == 'R') || (buffer[0] == 'V'))
         hasRumble = true;
 
-    rtcEnableRumble(!rtcEnabled && hasRumble);
+    rtcEnableRumble(!coreOptions.rtcEnabled && hasRumble);
 
-    doMirroring(mirroringEnable);
+    doMirroring(coreOptions.mirroringEnable);
 
     log("romSize         : %dKB\n", (romSize + 1023) / 1024);
-    log("has RTC         : %s.\n", rtcEnabled ? "Yes" : "No");
-    log("cpuSaveType     : %s.\n", savetype[cpuSaveType]);
-    if (cpuSaveType == 3)
-        log("flashSize       : %d.\n", flashSize);
-    else if (cpuSaveType == 1)
+    log("has RTC         : %s.\n", coreOptions.rtcEnabled ? "Yes" : "No");
+    log("cpuSaveType     : %s.\n", savetype[coreOptions.cpuSaveType]);
+    if (coreOptions.cpuSaveType == 3)
+        log("g_flashSize       : %d.\n", g_flashSize);
+    else if (coreOptions.cpuSaveType == 1)
         log("eepromSize      : %d.\n", eepromSize);
-    log("mirroringEnable : %s.\n", mirroringEnable ? "Yes" : "No");
+    log("mirroringEnable : %s.\n", coreOptions.mirroringEnable ? "Yes" : "No");
 }
 
 #ifdef _WIN32
@@ -920,20 +937,20 @@ static void gb_init(void)
 
     if (option_useBios) {
         snprintf(biosfile, sizeof(biosfile), "%s%c%s",
-            retro_system_directory, SLASH, biosname[gbCgbMode]);
+            retro_system_directory, SLASH, biosname[gbCgbMode ? 1 : 0]);
         log("Loading bios: %s\n", biosfile);
     }
 
     gbCPUInit(biosfile, option_useBios);
 
     if (gbBorderOn) {
-        systemWidth = gbBorderLineSkip = sgbWidth;
-        systemHeight = sgbHeight;
-        gbBorderColumnSkip = (sgbWidth - gbWidth) >> 1;
-        gbBorderRowSkip = (sgbHeight - gbHeight) >> 1;
+        systemWidth = gbBorderLineSkip = kSGBWidth;
+        systemHeight = kSGBHeight;
+        gbBorderColumnSkip = (kSGBWidth - kGBWidth) >> 1;
+        gbBorderRowSkip = (kSGBHeight - kGBHeight) >> 1;
     } else {
-        systemWidth = gbBorderLineSkip = gbWidth;
-        systemHeight = gbHeight;
+        systemWidth = gbBorderLineSkip = kGBWidth;
+        systemHeight = kGBHeight;
         gbBorderColumnSkip = gbBorderRowSkip = 0;
     }
 
@@ -943,46 +960,35 @@ static void gb_init(void)
     gbReset(); // also resets sound;
     set_gbPalette();
 
-    log("Rom size       : %02x (%dK)\n", gbRom[0x148], (romSize + 1023) / 1024);
-    log("Cartridge type : %02x (%s)\n", gbRom[0x147], gbGetCartridgeType());
-    log("Ram size       : %02x (%s)\n", gbRom[0x149], gbGetSaveRamSize());
+    log("Rom size       : %02x (%dK)\n", g_gbCartData.rom_flag(), (romSize + 1023) / 1024);
+    log("Cartridge type : %02x (%s)\n", g_gbCartData.mapper_flag(), gbGetCartridgeType());
+    log("Ram size       : %02x (%s)\n", g_gbCartData.ram_flag(), gbGetSaveRamSize());
+    log("CRC            : %02x (%02x)\n", g_gbCartData.header_checksum(), g_gbCartData.actual_header_checksum());
+    log("Checksum       : %04x (%04x)\n", g_gbCartData.global_checksum(), g_gbCartData.actual_global_checksum());
 
-    int i = 0;
-    uint8_t crc = 25;
-
-    for (i = 0x134; i < 0x14d; i++)
-        crc += gbRom[i];
-    crc = 256 - crc;
-    log("CRC            : %02x (%02x)\n", crc, gbRom[0x14d]);
-
-    uint16_t crc16 = 0;
-
-    for (i = 0; i < gbRomSize; i++)
-        crc16 += gbRom[i];
-
-    crc16 -= gbRom[0x14e] + gbRom[0x14f];
-    log("Checksum       : %04x (%04x)\n", crc16, gbRom[0x14e] * 256 + gbRom[0x14f]);
-
-    if (gbBattery)
+    if (g_gbCartData.has_battery())
         log("Game supports battery save ram.\n");
-    if (gbRom[0x143] == 0xc0)
+    if (g_gbCartData.RequiresCGB())
         log("Game works on CGB only\n");
-    else if (gbRom[0x143] == 0x80)
+    else if (g_gbCartData.SupportsCGB())
         log("Game supports GBC functions, GB compatible.\n");
-    if (gbRom[0x146] == 0x03)
+    if (g_gbCartData.sgb_support())
         log("Game supports SGB functions\n");
 }
 
 void retro_deinit(void)
 {
     emulating = 0;
-    core->emuCleanUp();
+    if (core)
+        core->emuCleanUp();
     soundShutdown();
+    libretro_supports_bitmasks = false;
 }
 
 void retro_reset(void)
 {
-    core->emuReset();
+    if (core)
+        core->emuReset();
     set_gbPalette();
 }
 
@@ -1017,9 +1023,14 @@ static int option_analogDeadzone;
 static int option_gyroSensitivity, option_tiltSensitivity;
 static bool option_swapAnalogSticks;
 
+static int color_mode = 0;
+static int prev_color_mode = 0;
+static float color_change = 0.0f;
+static float prev_color_change = 0.0f;
+
 static void update_variables(bool startup)
 {
-    struct retro_variable var = {0};
+    struct retro_variable var = { NULL, NULL };
     char key[256] = {0};
     int disabled_layers = 0;
     int sound_enabled = 0x30F;
@@ -1034,8 +1045,8 @@ static void update_variables(bool startup)
             disabled_layers |= 0x100 << i;
     }
 
-    layerSettings = 0xFF00 ^ disabled_layers;
-    layerEnable = DISPCNT & layerSettings;
+    coreOptions.layerSettings = 0xFF00 ^ disabled_layers;
+    coreOptions.layerEnable = DISPCNT & coreOptions.layerSettings;
     CPUUpdateRenderBuffers(false);
 
     strcpy(key, "vbam_sound_x");
@@ -1074,8 +1085,8 @@ static void update_variables(bool startup)
     }
 
     if (sound_changed) {
-        soundInterpolation = option_sndInterpolation;
-        soundFiltering     = option_sndFiltering;
+        g_gbaSoundInterpolation = option_sndInterpolation;
+        soundFiltering          = option_sndFiltering;
     }
 
     var.key = "vbam_usebios";
@@ -1105,14 +1116,10 @@ static void update_variables(bool startup)
 
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
         if (strcmp(var.value, "auto") == 0) {
-            gbBorderAutomatic = 1;
-        }
-        else if (!strcmp(var.value, "enabled")) {
-            gbBorderAutomatic = 0;
-            gbBorderOn = 1;
-        } else { // disabled
-            gbBorderOn = 0;
-            gbBorderAutomatic = 0;
+            gbBorderAutomatic = true;
+        } else {
+            gbBorderAutomatic = false;
+            gbBorderOn = (bool)(!strcmp(var.value, "enabled"));
         }
 
         if ((type == IMAGE_GB) && !startup)
@@ -1217,7 +1224,28 @@ static void update_variables(bool startup)
     var.value = NULL;
 
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        gbColorOption = (!strcmp(var.value, "enabled")) ? 1 : 0;
+        gbColorOption = (!strcmp(var.value, "enabled"));
+    }
+
+    var.key = "vbam_lcdfilter_type";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        prev_color_mode = color_mode;
+        if (!strcmp(var.value, "sRGB"))
+            color_mode = 0;
+        else if (!strcmp(var.value, "DCI"))
+            color_mode = 1;
+        else if (!strcmp(var.value, "Rec2020"))
+            color_mode = 2;
+    }
+
+    var.key = "vbam_color_change";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        prev_color_change = color_change;
+        color_change = ((float)atoi(var.value)) / 100;
     }
 
     var.key = "vbam_lcdfilter";
@@ -1226,8 +1254,20 @@ static void update_variables(bool startup)
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
         bool prev_lcdfilter = option_lcdfilter;
         option_lcdfilter = (!strcmp(var.value, "enabled")) ? true : false;
-        if (prev_lcdfilter != option_lcdfilter)
-            utilUpdateSystemColorMaps(option_lcdfilter);
+        if ((prev_color_change != color_change) || (prev_color_mode != color_mode)) {
+            if (type == IMAGE_GBA) {
+                gbafilter_set_params(color_mode, color_change);
+            } else {
+                gbcfilter_set_params(color_mode, color_change);
+            }
+        }
+        if ((prev_lcdfilter != option_lcdfilter) || (prev_color_change != color_change) || (prev_color_mode != color_mode)) {
+            if (type == IMAGE_GBA) {
+                gbafilter_update_colors(option_lcdfilter);
+            } else {
+                gbcfilter_update_colors(option_lcdfilter);
+            }
+        }
     }
 
     var.key = "vbam_interframeblending";
@@ -1253,39 +1293,6 @@ static void update_variables(bool startup)
     }
     else
         ifb_filter_func = NULL;
-
-    var.key = "vbam_show_advanced_options";
-    var.value = NULL;
-
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        bool newval = (!strcmp(var.value, "enabled")) ? true : false;
-        if ((option_showAdvancedOptions != newval) || startup) {
-            option_showAdvancedOptions = newval;
-            struct retro_core_option_display option_display;
-            unsigned i;
-            char options[][13] = {
-                "vbam_sound_1",
-                "vbam_sound_2",
-                "vbam_sound_3",
-                "vbam_sound_4",
-                "vbam_sound_5",
-                "vbam_sound_6",
-                "vbam_layer_1",
-                "vbam_layer_2",
-                "vbam_layer_3",
-                "vbam_layer_4",
-                "vbam_layer_5",
-                "vbam_layer_6",
-                "vbam_layer_7",
-                "vbam_layer_8"
-            };
-            option_display.visible = option_showAdvancedOptions;
-            for (i = 0; i < (sizeof(options) / sizeof(options[0])); i++) {
-                option_display.key = options[i];
-                environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
-            }
-        }
-    }
 
     // Hide some core options depending on rom image type
     if (startup) {
@@ -1414,6 +1421,7 @@ void updateInput_SolarSensor(void)
 static void updateInput_Joypad(void)
 {
     unsigned max_buttons = MAX_BUTTONS - ((type == IMAGE_GB) ? 2 : 0); // gb only has 8 buttons
+    int16_t inbuf = 0;
 
     for (unsigned port = 0; port < MAX_PLAYERS; port++)
     {
@@ -1421,8 +1429,16 @@ static void updateInput_Joypad(void)
         input_buf[port] = 0;
 
         if (retropad_device[port] == RETRO_DEVICE_JOYPAD) {
+            if (libretro_supports_bitmasks)
+                inbuf = input_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+            else
+            {
+                for (int i = 0; i < (RETRO_DEVICE_ID_JOYPAD_R3 + 1); i++)
+                    inbuf |= input_cb(0, RETRO_DEVICE_JOYPAD, 0, i) ? (1 << i) : 0;
+            }
+
             for (unsigned button = 0; button < max_buttons; button++)
-                input_buf[port] |= input_cb(port, RETRO_DEVICE_JOYPAD, 0, binds[button]) << button;
+                input_buf[port] |= (inbuf & (1 << binds[button])) ? (1 << button) : 0;
 
             if (option_turboEnable) {
                 /* Handle Turbo A & B buttons */
@@ -1461,17 +1477,34 @@ void retro_run(void)
         firstrun = false;
         /* Check if GB game has RTC data. Has to be check here since this is where the data will be
          * available when using libretro api. */
-        if ((type == IMAGE_GB) && gbRTCPresent) {
-            switch (gbRomType) {
-            case 0x0f:
-            case 0x10:
+        if ((type == IMAGE_GB) && g_gbCartData.has_rtc()) {
+            switch (g_gbCartData.mapper_type()) {
+            case gbCartData::MapperType::kMbc3:
                 /* Check if any RTC has been loaded, zero value means nothing has been loaded. */
                 if (!gbDataMBC3.mapperLastTime)
                     initRTC = true;
                 break;
-            case 0xfd:
+            case gbCartData::MapperType::kTama5:
                 if (!gbDataTAMA5.mapperLastTime)
                     initRTC = true;
+                break;
+            case gbCartData::MapperType::kHuC3:
+                if (!gbRTCHuC3.mapperLastTime)
+                    initRTC = true;
+                break;
+            case gbCartData::MapperType::kNone:
+            case gbCartData::MapperType::kMbc1:
+            case gbCartData::MapperType::kMbc2:
+            case gbCartData::MapperType::kMbc5:
+            case gbCartData::MapperType::kMbc6:
+            case gbCartData::MapperType::kMbc7:
+            case gbCartData::MapperType::kPocketCamera:
+            case gbCartData::MapperType::kMmm01:
+            case gbCartData::MapperType::kHuC1:
+            case gbCartData::MapperType::kGameGenie:
+            case gbCartData::MapperType::kGameShark:
+            case gbCartData::MapperType::kUnknown:
+                VBAM_NOTREACHED();
                 break;
             }
             /* Initialize RTC using local time if needed */
@@ -1504,21 +1537,25 @@ size_t retro_serialize_size(void)
 
 bool retro_serialize(void* data, size_t size)
 {
+    if (!core)
+        return false;
     if (size == serialize_size)
-        return core->emuWriteState((uint8_t*)data, size);
+        return core->emuWriteState((uint8_t*)data);
     return false;
 }
 
 bool retro_unserialize(const void* data, size_t size)
 {
+    if (!core)
+        return false;
     if (size == serialize_size)
-        return core->emuReadState((uint8_t*)data, size);
+        return core->emuReadState((uint8_t*)data);
     return false;
 }
 
 void retro_cheat_reset(void)
 {
-    cheatsEnabled = 1;
+    coreOptions.cheatsEnabled = 1;
     if (type == IMAGE_GBA)
         cheatsDeleteAll(false);
     else if (type == IMAGE_GB)
@@ -1544,7 +1581,7 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code)
     int i = 0;
 
     codeLine = (char *)calloc(codeLineSize, sizeof(char));
-    sprintf(name, "cheat_%d", index);
+    snprintf(name, sizeof(name), "cheat_%d", index);
     for (cursor = 0;; cursor++) {
         if (ISHEXDEC) {
             codeLine[codePos++] = toupper(code[cursor]);
@@ -1623,7 +1660,7 @@ bool retro_load_game(const struct retro_game_info *game)
       return false;
    }
 
-   utilUpdateSystemColorMaps(option_lcdfilter);
+   gbafilter_update_colors(option_lcdfilter);
    update_variables(true);
    soundInit();
 
@@ -1640,22 +1677,36 @@ bool retro_load_game(const struct retro_game_info *game)
       struct retro_memory_descriptor desc[11];
       memset(desc, 0, sizeof(desc));
 
-      desc[0].start=0x03000000; desc[0].select=0xFF000000; desc[0].len=0x8000;    desc[0].ptr=internalRAM;//fast WRAM
-      desc[1].start=0x02000000; desc[1].select=0xFF000000; desc[1].len=0x40000;   desc[1].ptr=workRAM;//slow WRAM
+      desc[0].start=0x03000000; desc[0].select=0xFF000000; desc[0].len=0x8000;    desc[0].ptr=g_internalRAM;//fast WRAM
+      desc[1].start=0x02000000; desc[1].select=0xFF000000; desc[1].len=0x40000;   desc[1].ptr=g_workRAM;//slow WRAM
       /* TODO: if SRAM is flash, use start=0 addrspace="S" instead */
-      desc[2].start=0x0E000000; desc[2].select=0;          desc[2].len=flashSize; desc[2].ptr=flashSaveMemory;//SRAM
-      desc[3].start=0x08000000; desc[3].select=0;          desc[3].len=romSize;   desc[3].ptr=rom;//ROM
-      desc[3].flags=RETRO_MEMDESC_CONST;
-      desc[4].start=0x0A000000; desc[4].select=0;          desc[4].len=romSize;   desc[4].ptr=rom;//ROM mirror 1
-      desc[4].flags=RETRO_MEMDESC_CONST;
-      desc[5].start=0x0C000000; desc[5].select=0;          desc[5].len=romSize;   desc[5].ptr=rom;//ROM mirror 2
-      desc[5].flags=RETRO_MEMDESC_CONST;
-      desc[6].start=0x00000000; desc[6].select=0;          desc[6].len=0x4000;    desc[6].ptr=bios;//BIOS
+      desc[2].start=0x0E000000; desc[2].select=0;          desc[2].len=g_flashSize; desc[2].ptr=flashSaveMemory;//SRAM
+
+      char ident = 0;
+      memcpy(&ident, &g_rom[0xAC], 1);
+
+      if (ident == 'M') {
+         desc[3].start=0x08000000; desc[3].select=0;          desc[3].len=SIZE_ROM;  desc[3].ptr=g_rom;//ROM
+         desc[3].flags=RETRO_MEMDESC_CONST;
+         desc[4].start=0x0A000000; desc[4].select=0;          desc[4].len=SIZE_ROM;  desc[4].ptr=g_rom;//ROM mirror 1
+         desc[4].flags=RETRO_MEMDESC_CONST;
+         desc[5].start=0x0C000000; desc[5].select=0;          desc[5].len=SIZE_ROM;  desc[5].ptr=g_rom;//ROM mirror 2
+         desc[5].flags=RETRO_MEMDESC_CONST;
+      } else {
+         desc[3].start=0x08000000; desc[3].select=0;          desc[3].len=romSize;   desc[3].ptr=g_rom;//ROM
+         desc[3].flags=RETRO_MEMDESC_CONST;
+         desc[4].start=0x0A000000; desc[4].select=0;          desc[4].len=romSize;   desc[4].ptr=g_rom;//ROM mirror 1
+         desc[4].flags=RETRO_MEMDESC_CONST;
+         desc[5].start=0x0C000000; desc[5].select=0;          desc[5].len=romSize;   desc[5].ptr=g_rom;//ROM mirror 2
+         desc[5].flags=RETRO_MEMDESC_CONST;
+      }
+
+      desc[6].start=0x00000000; desc[6].select=0;          desc[6].len=0x4000;    desc[6].ptr=g_bios;//BIOS
       desc[6].flags=RETRO_MEMDESC_CONST;
-      desc[7].start=0x06000000; desc[7].select=0xFF000000; desc[7].len=0x18000;   desc[7].ptr=vram;//VRAM
-      desc[8].start=0x05000000; desc[8].select=0xFF000000; desc[8].len=0x400;     desc[8].ptr=paletteRAM;//palettes
-      desc[9].start=0x07000000; desc[9].select=0xFF000000; desc[9].len=0x400;     desc[9].ptr=oam;//OAM
-      desc[10].start=0x04000000;desc[10].select=0;         desc[10].len=0x400;    desc[10].ptr=ioMem;//bunch of registers
+      desc[7].start=0x06000000; desc[7].select=0xFF000000; desc[7].len=0x18000;   desc[7].ptr=g_vram;//VRAM
+      desc[8].start=0x05000000; desc[8].select=0xFF000000; desc[8].len=0x400;     desc[8].ptr=g_paletteRAM;//palettes
+      desc[9].start=0x07000000; desc[9].select=0xFF000000; desc[9].len=0x400;     desc[9].ptr=g_oam;//OAM
+      desc[10].start=0x04000000;desc[10].select=0;         desc[10].len=0x400;    desc[10].ptr=g_ioMem;//bunch of registers
 
       struct retro_memory_map retromap = {
           desc,
@@ -1744,8 +1795,8 @@ bool retro_load_game(const struct retro_game_info *game)
 
    update_input_descriptors();    // Initialize input descriptors and info
    update_variables(false);
-   uint8_t* state_buf = (uint8_t*)malloc(2000000);
-   serialize_size = core->emuWriteState(state_buf, 2000000);
+   uint8_t* state_buf = (uint8_t*)malloc(2000080);
+   serialize_size = core->emuWriteState(state_buf);
    free(state_buf);
 
    emulating = 1;
@@ -1785,9 +1836,11 @@ bool systemCanChangeSoundQuality(void)
 void systemDrawScreen(void)
 {
     unsigned pitch = systemWidth * (systemColorDepth >> 3);
+    
     if (ifb_filter_func)
-        ifb_filter_func(pix, pitch, systemWidth, systemHeight);
-    video_cb(pix, systemWidth, systemHeight, pitch);
+        ifb_filter_func(g_pix, pitch, systemWidth, systemHeight);
+
+    video_cb(g_pix, systemWidth, systemHeight, pitch);
 }
 
 void systemSendScreen(void)
@@ -1809,7 +1862,7 @@ void systemMessage(const char* fmt, ...)
     char buffer[256];
     va_list ap;
     va_start(ap, fmt);
-    vsprintf(buffer, fmt, ap);
+    vsnprintf(buffer, sizeof(buffer), fmt, ap);
     if (log_cb)
         log_cb(RETRO_LOG_INFO, "%s\n", buffer);
     va_end(ap);
@@ -1820,7 +1873,7 @@ void systemMessage(int, const char* fmt, ...)
     char buffer[256];
     va_list ap;
     va_start(ap, fmt);
-    vsprintf(buffer, fmt, ap);
+    vsnprintf(buffer, sizeof(buffer), fmt, ap);
     if (log_cb)
         log_cb(RETRO_LOG_INFO, "%s\n", buffer);
     va_end(ap);
@@ -1954,7 +2007,7 @@ void systemShowSpeed(int)
 {
 }
 
-void system10Frames(int)
+void system10Frames()
 {
 }
 
@@ -1963,10 +2016,10 @@ uint32_t systemGetClock(void)
     return 0;
 }
 
-SoundDriver* systemSoundInit(void)
+std::unique_ptr<SoundDriver> systemSoundInit(void)
 {
     soundShutdown();
-    return new SoundRetro();
+    return std::make_unique<SoundRetro>();
 }
 
 void log(const char* defaultMsg, ...)
